@@ -1,10 +1,10 @@
 import { getChangesUrlWithPreferences } from "./url.js";
 
 const githubFilter = { url: [{ hostEquals: "github.com" }] };
+const preferenceUpdates = new Map();
 
-// GitHub uses both full document navigations and History API navigations.
-// Listening for both makes the preference persist when moving between PR tabs.
-chrome.webNavigation.onBeforeNavigate.addListener(redirectToDefaults, githubFilter);
+// Wait for the destination to commit before applying filters to a full navigation.
+chrome.webNavigation.onCommitted.addListener(redirectToDefaults, githubFilter);
 chrome.webNavigation.onHistoryStateUpdated.addListener(redirectToDefaults, githubFilter);
 
 async function redirectToDefaults(details) {
@@ -12,34 +12,52 @@ async function redirectToDefaults(details) {
     return;
   }
 
-  await applyPreferencesToUrl(details.tabId, details.url);
+  try {
+    await applyPreferences(details.tabId, details.url);
+  } catch (error) {
+    console.warn("Could not apply GitHub diff preferences", error);
+  }
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  let update;
   if (message?.type === "apply-preferences" && Number.isInteger(message.tabId)) {
-    applyPreferencesToTab(message.tabId)
-      .then(() => sendResponse({ ok: true }))
-      .catch((error) => sendResponse({ ok: false, error: error.message }));
-
-    return true;
+    update = applyPreferences(message.tabId);
+  } else if (message?.type === "github-url-changed" && sender.frameId === 0 &&
+      Number.isInteger(sender.tab?.id) && typeof message.url === "string") {
+    update = applyPreferences(sender.tab.id, message.url);
+  } else {
+    return;
   }
 
-  if (message?.type === "github-url-changed" && Number.isInteger(_sender.tab?.id) && typeof message.url === "string") {
-    applyPreferencesToUrl(_sender.tab.id, message.url)
-      .then(() => sendResponse({ ok: true }))
-      .catch((error) => sendResponse({ ok: false, error: error.message }));
-
-    return true;
-  }
+  update.then(() => sendResponse({ ok: true }))
+    .catch((error) => sendResponse({ ok: false, error: error.message }));
+  return true;
 });
 
-async function applyPreferencesToTab(tabId) {
-  const tab = await chrome.tabs.get(tabId);
-  return applyPreferencesToUrl(tabId, tab.url);
+async function applyPreferences(tabId, reportedUrl) {
+  // Multiple notifications can describe the same URL. Let each check see the
+  // navigation requested by the preceding update before deciding what to do.
+  const previous = preferenceUpdates.get(tabId) ?? Promise.resolve();
+  const update = previous.catch(() => {}).then(() => updateCurrentUrl(tabId, reportedUrl));
+  preferenceUpdates.set(tabId, update);
+
+  try {
+    await update;
+  } finally {
+    if (preferenceUpdates.get(tabId) === update) {
+      preferenceUpdates.delete(tabId);
+    }
+  }
 }
 
-async function applyPreferencesToUrl(tabId, url) {
+async function updateCurrentUrl(tabId, reportedUrl) {
   const preferences = await chrome.storage.sync.get(["hideWhitespace", "hideViewedFiles"]);
+  const { url, pendingUrl } = await chrome.tabs.get(tabId);
+  if (pendingUrl || (reportedUrl !== undefined && reportedUrl !== url)) {
+    return;
+  }
+
   const targetUrl = getChangesUrlWithPreferences(url, preferences);
 
   if (targetUrl) {
